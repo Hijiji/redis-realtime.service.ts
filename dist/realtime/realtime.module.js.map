@@ -1,0 +1,1 @@
+{"version":3,"file":"realtime.module.js","sourceRoot":"","sources":["../../src/realtime/realtime.module.ts"],"names":[],"mappings":";;;;;;;;;AAAA,2CAAwC;AACxC,+EAA0E;AAC1E,yDAAqD;AAM9C,IAAM,cAAc,GAApB,MAAM,cAAc;CAAG,CAAA;AAAjB,wCAAc;yBAAd,cAAc;IAJ1B,IAAA,eAAM,EAAC;QACN,SAAS,EAAE,CAAC,kCAAe,EAAE,+CAAqB,CAAC;QACnD,OAAO,EAAE,CAAC,kCAAe,EAAE,+CAAqB,CAAC;KAClD,CAAC;GACW,cAAc,CAAG"}
