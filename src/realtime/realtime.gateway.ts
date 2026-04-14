@@ -30,7 +30,11 @@ import {
   },
 })
 export class RealtimeGateway
-  implements OnModuleInit, OnModuleDestroy, OnGatewayConnection, OnGatewayDisconnect
+  implements
+    OnModuleInit,
+    OnModuleDestroy,
+    OnGatewayConnection,
+    OnGatewayDisconnect
 {
   // 모든 협업 room 이벤트 채널 패턴
   private readonly collabEventPattern = 'collab:room:*:events';
@@ -53,19 +57,25 @@ export class RealtimeGateway
   ) {}
 
   async onModuleInit() {
-    // ioredis는 publish/subscriber를 같은 연결에서 함께 쓰면 subscriber 모드 제약이 생겨 분리
+    // ioredis는 publish/subscriber를 같은 연결에서 함께 쓰면 subscriber 모드 제약이 생김 -> 분리
     this.redisPub = this.redis.duplicate();
     this.redisSub = this.redis.duplicate();
 
-    // 협업 이벤트 채널 패턴 구독
+    // 모든 협업 이벤트 채널 패턴 구독
     await this.redisSub.psubscribe(this.collabEventPattern);
-    // Redis에서 받은 메시지를 room broadcast로 브릿지
+    // pmessage: 패턴 구독에서 메시지가 올 때마다 실행되는 이벤트
+    // 역할: Redis pub/sub에 publish된 협업 이벤트를 받아서 해당 room의 모든 클라이언트에게 즉시 전파
+    // 흐름: Redis channel → handleCollabPubSubMessage 콜백 → room 클라이언트 emit
     this.redisSub.on('pmessage', (_pattern, channel, message) =>
       this.handleCollabPubSubMessage(channel, message),
     );
   }
 
   async onModuleDestroy() {
+    // 서버 종료 시 Redis pub/sub 정리: 구독 해제 + 연결 종료
+    //   패턴 구독을 해제해서 더 이상 메시지를 받지 않도록 함
+    //   구독을 해제하지 않으면 Redis 서버에서 이 서버를 계속 구독자로 관리하여 리소스 낭비
+    // quit(): Redis 연결 종료 - redisSub, redisPub 각각의 TCP 연결을 정리해서 포트와 메모리 해제
     if (this.redisSub) {
       await this.redisSub.punsubscribe(this.collabEventPattern);
       await this.redisSub.quit();
@@ -89,11 +99,41 @@ export class RealtimeGateway
     delete this.connectedSockets[socket.id];
   }
 
+  /**
+   * handleCollabPubSubMessage: Redis pub/sub에서 협업 이벤트를 받아서 room에 전파
+   * 1. Redis 채널에서 협업 이벤트 수신
+   * 2. 해당 room의 모든 클라이언트에게 즉시 broadcast
+   * @param channel
+   * @param message
+   * @returns
+   */
+  private async handleCollabPubSubMessage(channel: string, message: string) {
+    try {
+      // 채널 패턴에서 groupId 추출
+      const roomMatch = channel.match(/^collab:room:(.+):events$/);
+      if (!roomMatch) {
+        return;
+      }
+      const groupId = roomMatch[1];
+
+      const { eventName, envelope } = JSON.parse(message) as {
+        eventName?: string;
+        envelope?: Record<string, unknown>;
+      };
+      if (!eventName || !envelope) {
+        return;
+      }
+
+      this.server.to(groupId).emit(eventName, envelope);
+    } catch {}
+  }
+
+  // room 단위 채널: 같은 room에만 이벤트 전달
   private collabChannel(groupId: string) {
-    // room 단위 채널: 같은 room에만 이벤트 전달
     return `collab:room:${groupId}:events`;
   }
 
+  // 협업 이벤트를 Redis pub/sub에 발행하는 헬퍼 메서드
   private async publishCollabEnvelope(
     groupId: string,
     eventName: string,
@@ -110,6 +150,7 @@ export class RealtimeGateway
     );
   }
 
+  // 협업 이벤트를 발행하는 공통 로직 메서드
   private async emitCollabEvent(
     groupId: string,
     eventName: string,
@@ -117,13 +158,13 @@ export class RealtimeGateway
     socket: Socket,
     statePatch?: Record<string, unknown>,
   ) {
-    // ACTIVE room에서만 발행 허용
+    // ACTIVE room 여부 확인
     await this.collabRealtimeService.ensureRoomActive(groupId);
-    // 이벤트 순서 보장을 위한 서버 버전 증가
+    //버전 증가 -이벤트 순서 보장
     const version = await this.collabRealtimeService.nextVersion(groupId);
 
+    //상태 변경 이벤트일 경우, Redis room에 상태 반영
     if (statePatch) {
-      // 상태 변경 이벤트는 Redis room 상태에도 반영
       await this.collabRealtimeService.patchState(groupId, statePatch);
     }
 
@@ -132,8 +173,6 @@ export class RealtimeGateway
       groupId,
       serverVersion: version,
       serverTs: new Date().toISOString(),
-      sourceServerId: this.pubsubServerId,
-      sourceSocketId: socket.id,
     };
 
     // Pub/Sub에 발행하면 모든 인스턴스가 수신해서 각자 room으로 전파
@@ -141,44 +180,9 @@ export class RealtimeGateway
     return envelope;
   }
 
-  private async handleCollabPubSubMessage(channel: string, message: string) {
-    try {
-      // channel: collab:room:{groupId}:events
-      const roomMatch = channel.match(/^collab:room:(.+):events$/);
-      if (!roomMatch) {
-        return;
-      }
-
-      const groupId = roomMatch[1];
-      const { eventName, envelope } = JSON.parse(message) as {
-        eventName?: string;
-        envelope?: Record<string, unknown>;
-      };
-
-      if (!eventName || !envelope) {
-        return;
-      }
-
-      // 같은 room 참여자에게만 브로드캐스트
-      this.server.to(groupId).emit(eventName, envelope);
-
-      if (
-        envelope.sourceServerId === this.pubsubServerId &&
-        typeof envelope.sourceSocketId === 'string'
-      ) {
-        // source socket도 동일 room이면 재전송해서 즉시 반영 감을 맞춤
-        const sourceSocket = this.connectedSockets[envelope.sourceSocketId];
-        if (sourceSocket?.data?.groupId === groupId) {
-          this.server.to(envelope.sourceSocketId).emit(eventName, envelope);
-        }
-      }
-    } catch {
-      // 메시지 한 건 오류로 전체 pub/sub 루프가 멈추지 않게 보호
-    }
-  }
-
   private addAdminSocket(adminUserId: string, socketId: string) {
-    const existing = this.adminSocketsByUserId.get(adminUserId) || new Set<string>();
+    const existing =
+      this.adminSocketsByUserId.get(adminUserId) || new Set<string>();
     existing.add(socketId);
     this.adminSocketsByUserId.set(adminUserId, existing);
   }
@@ -275,7 +279,8 @@ export class RealtimeGateway
     @MessageBody() data: ForceCooTrainingExitDto,
     @ConnectedSocket() socket: Socket,
   ) {
-    const groupId = data.groupId || (socket.data?.groupId as string | undefined);
+    const groupId =
+      data.groupId || (socket.data?.groupId as string | undefined);
     if (!groupId) {
       throw new BadRequestException('groupId is required.');
     }
@@ -291,8 +296,6 @@ export class RealtimeGateway
       reason,
       serverVersion: version,
       serverTs: new Date().toISOString(),
-      sourceServerId: this.pubsubServerId,
-      sourceSocketId: socket.id,
     });
 
     await this.collabRealtimeService.removeActiveRoom(groupId);
@@ -333,10 +336,8 @@ export class RealtimeGateway
       throw new BadRequestException('groupId is required.');
     }
 
-    const authoringPositions = await this.collabRealtimeService.upsertAuthoringPosition(
-      groupId,
-      data,
-    );
+    const authoringPositions =
+      await this.collabRealtimeService.upsertAuthoringPosition(groupId, data);
 
     await this.emitCollabEvent(groupId, 'SharePosition', data, socket, {
       lastSharedPosition: data,
@@ -379,11 +380,15 @@ export class RealtimeGateway
     @MessageBody() data: CollabSyncRequestDto,
     @ConnectedSocket() socket: Socket,
   ) {
-    const groupId = data.groupId || (socket.data?.groupId as string | undefined);
+    const groupId =
+      data.groupId || (socket.data?.groupId as string | undefined);
     if (!groupId) {
       throw new BadRequestException('groupId is required.');
     }
 
-    socket.emit('CollabSyncResult', await this.collabRealtimeService.getSyncState(groupId));
+    socket.emit(
+      'CollabSyncResult',
+      await this.collabRealtimeService.getSyncState(groupId),
+    );
   }
 }
